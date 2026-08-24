@@ -1,0 +1,53 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gpu_orchestrator
+      POSTGRES_USER: orchestrator
+      POSTGRES_PASSWORD: orchestrator
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orchestrator"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.scheduler
+    environment:
+      SCHED_POLICY: backfill
+      SCHED_ADDR: ":8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # NOTE: requires the NVIDIA Container Toolkit on the host to actually see
+  # a GPU. On a CPU-only dev machine, the worker still starts and falls back
+  # to a mocked single-GPU profile (see worker/agent.cpp: discoverGPUs()),
+  # so you can exercise the full submit -> schedule -> dispatch loop without
+  # real hardware.
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+    command: ["gpu-node-1", "9001", "scheduler:8080"]
+    ports:
+      - "9001:9001"
+    depends_on:
+      - scheduler
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

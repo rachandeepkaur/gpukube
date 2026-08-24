@@ -1,0 +1,59 @@
+# A DaemonSet (not a Deployment) is the right primitive here: we want
+# exactly one worker agent per GPU node, tied to that node's actual GPU
+# hardware, and automatically scheduled onto any new GPU node that joins
+# the cluster (e.g. via the Ansible-provisioned nodes in ansible/).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gpu-worker
+  labels:
+    app: gpu-worker
+spec:
+  selector:
+    matchLabels:
+      app: gpu-worker
+  template:
+    metadata:
+      labels:
+        app: gpu-worker
+    spec:
+      # Only schedule onto nodes labeled as GPU-capable by the Ansible
+      # playbook / node labeler.
+      nodeSelector:
+        gpu: "true"
+      tolerations:
+        - key: "nvidia.com/gpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+      containers:
+        - name: worker-agent
+          image: gpu-job-orchestrator/worker:latest
+          command: ["./build/worker_agent"]
+          args:
+            - "$(NODE_NAME)"
+            - "9001"
+            - "gpu-scheduler:8080"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+          ports:
+            - containerPort: 9001
+          resources:
+            limits:
+              nvidia.com/gpu: 1 # requires the NVIDIA device plugin DaemonSet installed cluster-wide
+          readinessProbe:
+            httpGet: { path: /healthz, port: 9001 }
+            initialDelaySeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gpu-worker-headless
+spec:
+  clusterIP: None # headless: scheduler dispatches to individual pod IPs, not a load-balanced VIP
+  selector:
+    app: gpu-worker
+  ports:
+    - port: 9001
+      targetPort: 9001

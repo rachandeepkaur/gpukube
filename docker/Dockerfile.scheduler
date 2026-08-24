@@ -1,0 +1,14 @@
+# Multi-stage build: compile the Go binary in a full SDK image, ship only
+# the static binary in a minimal runtime image.
+FROM golang:1.22-alpine AS build
+WORKDIR /src
+COPY go.mod ./
+COPY internal ./internal
+COPY cmd ./cmd
+RUN go mod tidy && \
+    CGO_ENABLED=0 go build -o /out/scheduler ./cmd/scheduler
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /out/scheduler /scheduler
+EXPOSE 8080
+ENTRYPOINT ["/scheduler"]

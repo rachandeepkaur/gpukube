@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gpu-scheduler
+  labels:
+    app: gpu-scheduler
+spec:
+  replicas: 1 # single active scheduler for now; see README for HA notes
+  selector:
+    matchLabels:
+      app: gpu-scheduler
+  template:
+    metadata:
+      labels:
+        app: gpu-scheduler
+    spec:
+      containers:
+        - name: scheduler
+          image: gpu-job-orchestrator/scheduler:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: SCHED_POLICY
+              value: "backfill"
+            - name: SCHED_ADDR
+              value: ":8080"
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 10
+          resources:
+            requests: { cpu: "250m", memory: "128Mi" }
+            limits: { cpu: "500m", memory: "256Mi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gpu-scheduler
+spec:
+  selector:
+    app: gpu-scheduler
+  ports:
+    - port: 8080
+      targetPort: 8080
+  type: ClusterIP

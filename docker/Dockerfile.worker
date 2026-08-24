@@ -1,0 +1,21 @@
+# Based on the NVIDIA CUDA devel image so nvcc and nvidia-smi are available
+# inside the container for building and running GPU jobs. Requires the
+# NVIDIA Container Toolkit on the host (`--gpus all` at `docker run`, or the
+# `nvidia` RuntimeClass in Kubernetes — see k8s/worker-daemonset.yaml).
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /worker
+COPY worker/ .
+
+RUN cmake -S . -B build && cmake --build build --target worker_agent -j"$(nproc)"
+# vector_add only builds if CUDA_ARCHITECTURES matches the build host's GPU;
+# in most CI/dev setups without a GPU present at build time, build it at
+# container runtime instead: `nvcc -O2 kernel.cu -o vector_add`
+
+EXPOSE 9001
+ENTRYPOINT ["./build/worker_agent"]
+CMD ["gpu-node-1", "9001", "scheduler:8080"]

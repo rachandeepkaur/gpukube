@@ -1,0 +1,129 @@
+---
+# Provisions a bare Ubuntu 22.04 VM/host into a GPU-ready Kubernetes worker
+# node: NVIDIA driver + CUDA toolkit, container runtime, kubelet/kubeadm,
+# and the NVIDIA device plugin prerequisites, then joins it to the cluster
+# and labels it so the worker DaemonSet (k8s/worker-daemonset.yaml) will
+# schedule onto it.
+#
+# Run:
+#   ansible-playbook -i inventory.ini provision_gpu_node.yml \
+#     --extra-vars "kubeadm_join_command='kubeadm join ... --token ...'"
+
+- name: Provision GPU worker node
+  hosts: gpu_nodes
+  become: true
+  vars:
+    cuda_version: "12-4"
+    kubernetes_version: "1.29.0-1.1"
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install base build tools
+      apt:
+        name:
+          - build-essential
+          - ca-certificates
+          - curl
+          - gnupg
+          - software-properties-common
+        state: present
+
+    # ---- NVIDIA driver + CUDA toolkit -------------------------------
+    - name: Add NVIDIA CUDA apt key
+      apt_key:
+        url: https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/3bf863cc.pub
+        state: present
+
+    - name: Add NVIDIA CUDA apt repository
+      apt_repository:
+        repo: "deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/ /"
+        state: present
+        filename: cuda
+
+    - name: Install NVIDIA driver
+      apt:
+        name: nvidia-driver-550
+        state: present
+        update_cache: true
+
+    - name: Install CUDA toolkit
+      apt:
+        name: "cuda-toolkit-{{ cuda_version }}"
+        state: present
+
+    - name: Reboot to load NVIDIA kernel module
+      reboot:
+        reboot_timeout: 300
+      when: ansible_facts['pkg_mgr'] is defined # placeholder guard; drivers require a reboot on first install
+
+    - name: Verify GPU is visible
+      command: nvidia-smi
+      register: nvidia_smi_out
+      changed_when: false
+
+    - debug:
+        var: nvidia_smi_out.stdout
+
+    # ---- Container runtime -------------------------------------------
+    - name: Install Docker
+      apt:
+        name:
+          - docker.io
+        state: present
+
+    - name: Add NVIDIA Container Toolkit repo
+      shell: |
+        curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | \
+          gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+        curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
+          sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
+          tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+      args:
+        creates: /etc/apt/sources.list.d/nvidia-container-toolkit.list
+
+    - name: Install NVIDIA Container Toolkit
+      apt:
+        name: nvidia-container-toolkit
+        state: present
+        update_cache: true
+
+    - name: Configure Docker to use the NVIDIA runtime
+      command: nvidia-ctk runtime configure --runtime=docker
+      notify: restart docker
+
+    # ---- Kubernetes join ------------------------------------------------
+    - name: Add Kubernetes apt repo
+      apt_repository:
+        repo: "deb https://pkgs.k8s.io/core:/stable:/v1.29/deb/ /"
+        state: present
+        filename: kubernetes
+
+    - name: Install kubelet, kubeadm, kubectl
+      apt:
+        name:
+          - "kubelet={{ kubernetes_version }}"
+          - "kubeadm={{ kubernetes_version }}"
+          - "kubectl={{ kubernetes_version }}"
+        state: present
+
+    - name: Join the Kubernetes cluster
+      command: "{{ kubeadm_join_command }}"
+      args:
+        creates: /etc/kubernetes/kubelet.conf
+
+    - name: Label node as GPU-capable
+      command: >
+        kubectl --kubeconfig=/etc/kubernetes/kubelet.conf
+        label node {{ inventory_hostname }} gpu=true --overwrite
+      delegate_to: localhost
+      run_once: false
+
+  handlers:
+    - name: restart docker
+      service:
+        name: docker
+        state: restarted
