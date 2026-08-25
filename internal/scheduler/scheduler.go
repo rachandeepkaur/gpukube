@@ -52,12 +52,30 @@ func (s *Scheduler) Submit(name, command string, priority int, res queue.Resourc
 }
 
 // RegisterWorker adds or updates a worker's advertised capacity. Called by
-// the C++ agent on startup and on every heartbeat.
+// the C++ agent on startup and on every heartbeat (the agent re-registers
+// instead of sending a separate heartbeat payload).
 func (s *Scheduler) RegisterWorker(w *queue.Worker) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	w.LastHeartbeat = time.Now().UTC()
-	s.workers[w.ID] = w
+
+	now := time.Now().UTC()
+	existing, ok := s.workers[w.ID]
+	if !ok {
+		w.LastHeartbeat = now
+		s.workers[w.ID] = w
+		return
+	}
+
+	// A heartbeat only carries identity/capacity — it doesn't know about
+	// jobs the scheduler has placed since the last heartbeat. Overwriting
+	// the whole record (as before) wiped CurrentJobIDs and replaced our
+	// reserved-memory accounting with the agent's live nvidia-smi reading,
+	// which lags real placements and never reflects mocked/subprocess jobs
+	// at all. Update only what the heartbeat legitimately owns.
+	existing.Address = w.Address
+	existing.GPUCount = w.GPUCount
+	existing.GPUMemTotalMB = w.GPUMemTotalMB
+	existing.LastHeartbeat = now
 }
 
 // GetJob returns a job by ID, or nil if unknown.
@@ -100,6 +118,12 @@ func (s *Scheduler) MarkFinished(jobID string, exitCode int) {
 		w.GPUMemUsedMB -= job.Resources.GPUMemMB
 		if w.GPUMemUsedMB < 0 {
 			w.GPUMemUsedMB = 0
+		}
+		for i, id := range w.CurrentJobIDs {
+			if id == jobID {
+				w.CurrentJobIDs = append(w.CurrentJobIDs[:i], w.CurrentJobIDs[i+1:]...)
+				break
+			}
 		}
 	}
 }
