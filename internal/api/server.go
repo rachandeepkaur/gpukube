@@ -11,6 +11,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -22,16 +23,45 @@ import (
 type Server struct {
 	sched *scheduler.Scheduler
 	mux   *http.ServeMux
+	token string
 }
 
-func NewServer(sched *scheduler.Scheduler) *Server {
-	s := &Server{sched: sched, mux: http.NewServeMux()}
+// NewServer wires up the HTTP API. token is a shared secret every caller
+// (the gjob CLI, the worker agent) must present as `Authorization: Bearer
+// <token>` — without it, anyone who can reach the scheduler could submit
+// jobs (arbitrary commands, since the worker runs them via a shell),
+// register fake workers, or forge job-completion reports.
+func NewServer(sched *scheduler.Scheduler, token string) *Server {
+	s := &Server{sched: sched, mux: http.NewServeMux(), token: token}
 	s.routes()
 	return s
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// /healthz stays open so k8s liveness/readiness probes (which don't
+	// carry the shared secret) keep working.
+	if r.URL.Path == "/healthz" {
+		s.mux.ServeHTTP(w, r)
+		return
+	}
+	if !s.authorized(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// authorized checks the request's bearer token against the configured
+// shared secret. Uses a constant-time comparison so response timing can't
+// be used to guess the token byte-by-byte.
+func (s *Server) authorized(r *http.Request) bool {
+	const prefix = "Bearer "
+	h := r.Header.Get("Authorization")
+	if !strings.HasPrefix(h, prefix) {
+		return false
+	}
+	got := strings.TrimPrefix(h, prefix)
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
 }
 
 func (s *Server) routes() {

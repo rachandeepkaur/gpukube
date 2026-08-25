@@ -24,6 +24,9 @@ spec:
               value: "backfill"
             - name: SCHED_ADDR
               value: ":8080"
+            - name: SCHED_TOKEN
+              valueFrom:
+                secretKeyRef: { name: gpu-scheduler-auth, key: token }
           readinessProbe:
             httpGet: { path: /healthz, port: 8080 }
             initialDelaySeconds: 3

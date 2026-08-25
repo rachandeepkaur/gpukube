@@ -88,13 +88,27 @@ can still exercise the full flow):
 docker compose up --build
 ```
 
-Then, in another terminal:
+Then, in another terminal (the compose file's dev token is `dev-local-token`;
+use whatever you set `SCHED_TOKEN` to for a real deployment):
 
 ```bash
 cd cli
+export SCHED_TOKEN=dev-local-token
 python3 gjob.py submit --name vecadd --gpus 1 --gpu-mem 2000 --priority 5 -- ./vector_add 1000000
 python3 gjob.py list --watch
 ```
+
+The scheduler's HTTP API requires this shared secret as `Authorization:
+Bearer <token>` on every endpoint except `/healthz` — it refuses to start
+without `SCHED_TOKEN` set. The worker agent enforces the same secret on its
+own `/run` endpoint, since that endpoint executes arbitrary commands and is
+the most sensitive one in the system. In Kubernetes, both sides read the
+token from a Secret (see `k8s/scheduler-secret.yaml`).
+
+Finished jobs and workers that stop heartbeating are pruned automatically
+after a retention window (default 1h for jobs, 10m for dead workers) so a
+long-running scheduler's in-memory state doesn't grow without bound. Tune
+job retention with `JOB_RETENTION` (a Go duration, e.g. `30m`).
 
 ## Running the Go tests
 

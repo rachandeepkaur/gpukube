@@ -92,9 +92,20 @@ GPUInfo discoverGPUs() {
 
 std::string g_workerID;
 std::string g_schedulerAddr;
+std::string g_token; // shared secret; empty means auth is disabled (dev only)
+
+// Applies the shared-secret bearer token to an outgoing client, if one is
+// configured. Every call site builds its own short-lived Client, so this
+// has to be re-applied each time rather than set once globally.
+void applyAuth(httplib::Client& cli) {
+    if (!g_token.empty()) {
+        cli.set_bearer_token_auth(g_token.c_str());
+    }
+}
 
 void registerWithScheduler(const GPUInfo& gpu, const std::string& listenAddr) {
     httplib::Client cli(("http://" + g_schedulerAddr).c_str());
+    applyAuth(cli);
     json body = {
         {"id", g_workerID},
         {"address", listenAddr},
@@ -121,6 +132,7 @@ void heartbeatLoop(const GPUInfo& initialGPU, const std::string& listenAddr) {
 
 void reportJobComplete(const std::string& jobID, int exitCode) {
     httplib::Client cli(("http://" + g_schedulerAddr).c_str());
+    applyAuth(cli);
     json body = {{"exit_code", exitCode}};
     auto res = cli.Post(("/jobs/" + jobID + "/complete").c_str(), body.dump(), "application/json");
     if (!res || res->status != 200) {
@@ -140,11 +152,38 @@ int main(int argc, char** argv) {
     g_schedulerAddr = argv[3];
     std::string listenAddr = "localhost:" + port; // in k8s this is the pod's service DNS name
 
+    if (const char* token = std::getenv("SCHED_TOKEN")) {
+        g_token = token;
+    }
+    if (g_token.empty()) {
+        std::cerr << "[worker] SCHED_TOKEN must be set in the environment — it's the shared "
+                     "secret used both to authenticate to the scheduler and to protect this "
+                     "agent's own /run endpoint (which executes arbitrary commands)\n";
+        return 1;
+    }
+
     GPUInfo gpu = discoverGPUs();
     registerWithScheduler(gpu, listenAddr);
     std::thread(heartbeatLoop, gpu, listenAddr).detach();
 
     httplib::Server svr;
+
+    // /run executes an arbitrary shell command by design (that's the job),
+    // so it's the most dangerous endpoint in the system if left open. Reject
+    // anything without the shared secret before it reaches a handler.
+    // /healthz stays open for the k8s probe, which doesn't send the token.
+    svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
+        if (req.path == "/healthz" || g_token.empty()) {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+        std::string want = "Bearer " + g_token;
+        if (req.get_header_value("Authorization") != want) {
+            res.status = 401;
+            res.set_content("unauthorized", "text/plain");
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
 
     // The scheduler POSTs a Job (matching internal/queue/job.go's JSON tags)
     // to this endpoint. We run it as a subprocess and report the result.

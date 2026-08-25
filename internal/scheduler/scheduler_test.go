@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"testing"
+	"time"
 
 	"github.com/rachandeepkaur/gpu-job-orchestrator/internal/queue"
 )
@@ -69,5 +70,37 @@ func TestMarkFinishedRemovesJobFromWorker(t *testing.T) {
 	}
 	if got.GPUMemUsedMB != 0 {
 		t.Fatalf("expected GPUMemUsedMB to be freed, got %d", got.GPUMemUsedMB)
+	}
+}
+
+// TestTickReapsStaleState guards against unbounded growth of the in-memory
+// job/worker maps: a long-finished job and a long-dead worker should both
+// be pruned on the next scheduling tick.
+func TestTickReapsStaleState(t *testing.T) {
+	s := NewScheduler(FIFOPolicy{}, func(*queue.Job, *queue.Worker) error { return nil })
+	s.SetJobRetention(time.Millisecond)
+	s.workerRetention = time.Millisecond
+
+	longAgo := time.Now().UTC().Add(-time.Hour)
+	s.mu.Lock()
+	s.jobs["old"] = &queue.Job{ID: "old", State: queue.StateDone, FinishedAt: &longAgo}
+	s.jobs["pending"] = &queue.Job{ID: "pending", State: queue.StatePending, SubmittedAt: time.Now().UTC()}
+	s.workers["dead"] = &queue.Worker{ID: "dead", LastHeartbeat: longAgo}
+	s.mu.Unlock()
+
+	time.Sleep(2 * time.Millisecond)
+	s.tick()
+
+	if s.GetJob("old") != nil {
+		t.Fatal("expected long-finished job to be reaped")
+	}
+	if s.GetJob("pending") == nil {
+		t.Fatal("expected pending job to survive the tick")
+	}
+	s.mu.Lock()
+	_, deadStillPresent := s.workers["dead"]
+	s.mu.Unlock()
+	if deadStillPresent {
+		t.Fatal("expected long-dead worker to be reaped")
 	}
 }

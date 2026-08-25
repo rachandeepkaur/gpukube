@@ -14,11 +14,20 @@ import (
 // one-line change (see NewScheduler), which is the point of the Strategy
 // pattern in policy.go.
 type Scheduler struct {
-	mu      sync.Mutex
-	jobs    map[string]*queue.Job
-	workers map[string]*queue.Worker
-	policy  Policy
+	mu       sync.Mutex
+	jobs     map[string]*queue.Job
+	workers  map[string]*queue.Worker
+	policy   Policy
 	dispatch func(job *queue.Job, worker *queue.Worker) error
+
+	// Job/worker state lives only in memory (no Postgres wiring yet — see
+	// db/schema.sql), so both maps are reaped on a timer to bound growth on
+	// a long-running instance. jobRetention keeps finished jobs around long
+	// enough to answer `gjob status`; workerRetention is deliberately much
+	// longer than the 30s heartbeat-miss cutoff used for scheduling, so a
+	// node that flaps briefly doesn't lose its record, only its eligibility.
+	jobRetention    time.Duration
+	workerRetention time.Duration
 }
 
 // NewScheduler wires up a scheduler with the given policy and a dispatch
@@ -26,11 +35,21 @@ type Scheduler struct {
 // see internal/api for the HTTP version used by the worker agent).
 func NewScheduler(policy Policy, dispatch func(*queue.Job, *queue.Worker) error) *Scheduler {
 	return &Scheduler{
-		jobs:     make(map[string]*queue.Job),
-		workers:  make(map[string]*queue.Worker),
-		policy:   policy,
-		dispatch: dispatch,
+		jobs:            make(map[string]*queue.Job),
+		workers:         make(map[string]*queue.Worker),
+		policy:          policy,
+		dispatch:        dispatch,
+		jobRetention:    time.Hour,
+		workerRetention: 10 * time.Minute,
 	}
+}
+
+// SetJobRetention overrides how long finished (DONE/FAILED) jobs are kept
+// in memory before being reaped. Default is 1 hour.
+func (s *Scheduler) SetJobRetention(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.jobRetention = d
 }
 
 // Submit adds a new job to the pending queue and returns its assigned ID.
@@ -146,17 +165,28 @@ func (s *Scheduler) RunLoop(interval time.Duration, stop <-chan struct{}) {
 
 func (s *Scheduler) tick() {
 	s.mu.Lock()
+	now := time.Now().UTC()
+
 	var pending []*queue.Job
-	for _, j := range s.jobs {
+	for id, j := range s.jobs {
 		if j.State == queue.StatePending {
 			pending = append(pending, j)
+			continue
+		}
+		if isTerminal(j.State) && j.FinishedAt != nil && now.Sub(*j.FinishedAt) > s.jobRetention {
+			delete(s.jobs, id)
 		}
 	}
+
 	var workers []*queue.Worker
-	for _, w := range s.workers {
+	for id, w := range s.workers {
+		if now.Sub(w.LastHeartbeat) > s.workerRetention {
+			delete(s.workers, id)
+			continue
+		}
 		// Drop workers that missed too many heartbeats — mirrors how
 		// SLURM marks nodes DOWN/DRAIN on missed pings.
-		if time.Since(w.LastHeartbeat) < 30*time.Second {
+		if now.Sub(w.LastHeartbeat) < 30*time.Second {
 			workers = append(workers, w)
 		}
 	}
@@ -184,4 +214,8 @@ func (s *Scheduler) tick() {
 			}
 		}(p)
 	}
+}
+
+func isTerminal(st queue.JobState) bool {
+	return st == queue.StateDone || st == queue.StateFailed
 }

@@ -8,6 +8,7 @@ Examples:
     gjob list --watch
 
 Configure the scheduler address with SCHED_ADDR (default http://localhost:8080).
+Configure the shared auth secret with SCHED_TOKEN (must match the scheduler's).
 """
 import argparse
 import json
@@ -18,17 +19,27 @@ import urllib.error
 import urllib.request
 
 SCHED_ADDR = os.environ.get("SCHED_ADDR", "http://localhost:8080")
+SCHED_TOKEN = os.environ.get("SCHED_TOKEN", "")
 
 
 def _request(method: str, path: str, payload: dict | None = None) -> dict:
     url = f"{SCHED_ADDR}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, method=method,
-                                  headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if SCHED_TOKEN:
+        headers["Authorization"] = f"Bearer {SCHED_TOKEN}"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             body = resp.read()
             return json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            print("error: unauthorized — set SCHED_TOKEN to match the scheduler's shared secret",
+                  file=sys.stderr)
+        else:
+            print(f"error from scheduler at {SCHED_ADDR}: {e}", file=sys.stderr)
+        sys.exit(1)
     except urllib.error.URLError as e:
         print(f"error contacting scheduler at {SCHED_ADDR}: {e}", file=sys.stderr)
         sys.exit(1)

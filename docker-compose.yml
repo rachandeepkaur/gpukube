@@ -24,6 +24,9 @@ services:
     environment:
       SCHED_POLICY: backfill
       SCHED_ADDR: ":8080"
+      # Shared secret the CLI and worker agents must send as a Bearer
+      # token. Change this for anything beyond local dev.
+      SCHED_TOKEN: dev-local-token
     ports:
       - "8080:8080"
     depends_on:
@@ -40,6 +43,8 @@ services:
       context: .
       dockerfile: docker/Dockerfile.worker
     command: ["gpu-node-1", "9001", "scheduler:8080"]
+    environment:
+      SCHED_TOKEN: dev-local-token
     ports:
       - "9001:9001"
     depends_on:
